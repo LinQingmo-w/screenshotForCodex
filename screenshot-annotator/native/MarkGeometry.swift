@@ -2,11 +2,39 @@ import AppKit
 
 /// 标注对象的命中与变换统一使用源图像素，拖动、导出和 Retina 显示共用相同坐标。
 enum MarkGeometry {
-    /// 文字使用实际字体尺寸；细线也保留非零包围框，以支持缩放手柄。
+    /// 统一文字绘制与测量的字体和断行样式，确保编辑框、选中框与导出图片一致。
+    static func textAttributes(fontSize: CGFloat, color: NSColor? = nil) -> [NSAttributedString.Key: Any] {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        var attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+            .paragraphStyle: paragraph,
+        ]
+        if let color = color { attributes[.foregroundColor] = color }
+        return attributes
+    }
+
+    /// 测量单行或按最大宽度自动换行后的文字尺寸；maxWidth 为空时不限制行宽。
+    static func textSize(_ text: String, fontSize: CGFloat, maxWidth: CGFloat?) -> CGSize {
+        let attributes = textAttributes(fontSize: fontSize)
+        if let maxWidth = maxWidth, maxWidth > 0 {
+            let measured = (text as NSString).boundingRect(
+                with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attributes,
+                context: nil
+            ).size
+            return CGSize(width: min(maxWidth, ceil(measured.width)), height: ceil(measured.height))
+        }
+        let measured = (text as NSString).size(withAttributes: attributes)
+        return CGSize(width: ceil(measured.width), height: ceil(measured.height))
+    }
+
+    /// 文字使用实际字体尺寸与自动换行宽度；细线也保留非零包围框，以支持缩放手柄。
     static func bounds(_ mark: Mark, fontSize: CGFloat) -> CGRect {
         guard let first = mark.points.first else { return .zero }
         if mark.tool == .text {
-            let size = (mark.text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize * mark.textScale, weight: .semibold)])
+            let size = textSize(mark.text, fontSize: fontSize * mark.textScale, maxWidth: mark.textMaxWidth)
             return CGRect(origin: first, size: CGSize(width: max(8, size.width), height: max(8, size.height)))
         }
         let xs = mark.points.map(\.x), ys = mark.points.map(\.y)
@@ -61,6 +89,9 @@ enum MarkGeometry {
         if mark.tool == .text {
             let factor = abs(sx - 1) > abs(sy - 1) ? sx : sy
             result.textScale = min(8, max(0.25, mark.textScale * factor))
+            if let maxWidth = mark.textMaxWidth, mark.textScale > 0 {
+                result.textMaxWidth = max(24, maxWidth * (result.textScale / mark.textScale))
+            }
         }
         return result
     }

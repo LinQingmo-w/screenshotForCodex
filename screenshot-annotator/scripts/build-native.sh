@@ -13,7 +13,7 @@ echo "已构建：$APP_DIR"
 QUICK_APP="$PROJECT_DIR/.build/Screenshot Quick Start.app"
 mkdir -p "$QUICK_APP/Contents/MacOS"
 /usr/bin/swiftc -swift-version 5 -target "$(uname -m)-apple-macos12.3" -O -module-cache-path "$PROJECT_DIR/.build/ModuleCache" -framework AppKit -framework Carbon \
-  "$PROJECT_DIR/native/QuickStart.swift" -o "$QUICK_APP/Contents/MacOS/ScreenshotQuickStart"
+  "$PROJECT_DIR/native/ComposerPolicy.swift" "$PROJECT_DIR/native/QuickStart.swift" -o "$QUICK_APP/Contents/MacOS/ScreenshotQuickStart"
 cp "$PROJECT_DIR/native/QuickStartInfo.plist" "$QUICK_APP/Contents/Info.plist"
 /usr/bin/codesign --force --sign - "$QUICK_APP"
 echo "已构建：$QUICK_APP"

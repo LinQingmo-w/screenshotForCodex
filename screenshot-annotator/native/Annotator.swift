@@ -71,30 +71,51 @@ final class Session {
     }
 }
 
-/// 点击完成时才选择 Codex 当前聊天输入框，不绑定截图开始时的窗口。
+/// 点击完成时才选择目标客户端当前聊天输入框，不绑定截图开始时的窗口。
 final class PasteTarget {
-    /// 当前 Codex 进程，用 PID 防止切到另一个同名应用。
+    /// 命中的目标客户端类型（Codex 或 Antigravity）。
+    let targetKind: TargetAppKind
+    /// 当前目标进程，用 PID 防止切到另一个同名应用。
     let application: NSRunningApplication
     /// AX 应用、窗口、输入框引用，用于粘贴前再次校验。
     let appElement: AXUIElement
     let windowElement: AXUIElement
     let composer: AXUIElement
 
-    /// 仅定位当前目标进程，供控件树准备与输入框查找共享相同的多实例规则。
-    private static func currentApplication() throws -> NSRunningApplication {
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
-        let frontmost = NSWorkspace.shared.frontmostApplication
-        let application = running.first { $0.processIdentifier == frontmost?.processIdentifier }
-            ?? (running.count == 1 ? running.first : nil)
-        guard let application = application else {
-            throw AnnotatorError(message: "请先打开目标 Codex 聊天；若运行了多个 Codex 实例，请先激活要附图的那个。")
+    /// 从启动参数读取菜单栏记录的最近激活时间；MCP 直接启动时为空字典并回退默认优先级。
+    static func recentTargetsFromArguments(_ arguments: [String] = CommandLine.arguments) -> [TargetAppKind: Double] {
+        guard let index = arguments.firstIndex(of: "--recent-targets"), index + 1 < arguments.count else { return [:] }
+        return TargetSelectionPolicy.decode(arguments[index + 1])
+    }
+
+    /// 依据前台状态、最近使用时间和默认回退顺序（Codex → Antigravity）定位唯一目标进程。
+    private static func currentApplication(recentTargets: [TargetAppKind: Double] = recentTargetsFromArguments()) throws -> (TargetAppKind, NSRunningApplication) {
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        var runningApps: [Int32: (TargetAppKind, NSRunningApplication)] = [:]
+        var snapshots: [RunningTarget] = []
+        for kind in TargetAppKind.allCases {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: kind.rawValue) {
+                let pid = app.processIdentifier
+                runningApps[pid] = (kind, app)
+                snapshots.append(RunningTarget(kind: kind, pid: pid, isFrontmost: pid == frontmostPID))
+            }
         }
-        return application
+        switch TargetSelectionPolicy.select(running: snapshots, lastUsed: recentTargets) {
+        case .selected(let target):
+            guard let resolved = runningApps[target.pid] else {
+                throw AnnotatorError(message: "无法定位目标应用，请先打开 Codex 或 Antigravity。")
+            }
+            return resolved
+        case .noneRunning:
+            throw AnnotatorError(message: "请先打开 Codex 或 Antigravity 聊天窗口。")
+        case .ambiguous(let kind):
+            throw AnnotatorError(message: "运行了多个 \(kind.displayName) 实例，请先激活要附图的那个。")
+        }
     }
 
     /// 按需请求 Chromium 完整控件树；每轮查找前只调用一次，避免重复请求重置两秒防抖。
     static func requestFullAccessibilityIfNeeded() {
-        guard AXIsProcessTrusted(), let application = try? currentApplication() else { return }
+        guard AXIsProcessTrusted(), let (_, application) = try? currentApplication() else { return }
         let app = AXUIElementCreateApplication(application.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 2)
         guard (attribute(app, "AXEnhancedUserInterface") as? Bool) != true else { return }
@@ -104,14 +125,16 @@ final class PasteTarget {
         _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     }
 
-    /// 点击对勾时读取已运行 Codex 当前窗口和输入框；不读取截图前的聊天状态。
-    init(allowFocused: Bool = false) throws {
-        let application = try Self.currentApplication()
+    /// 点击对勾时读取目标客户端当前窗口和输入框；不读取截图前的聊天状态。
+    init(allowFocused: Bool = false, recentTargets: [TargetAppKind: Double] = recentTargetsFromArguments()) throws {
+        let (targetKind, application) = try Self.currentApplication(recentTargets: recentTargets)
+        let appName = targetKind.displayName
         guard AXIsProcessTrusted() else {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
             throw AnnotatorError(message: "尚未获得辅助功能权限。请在系统设置中允许 screenshotForCodex，然后重新截图。")
         }
+        self.targetKind = targetKind
         self.application = application
         appElement = AXUIElementCreateApplication(application.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, 2)
@@ -120,7 +143,7 @@ final class PasteTarget {
             ?? attribute(appElement, kAXMainWindowAttribute)
             ?? (windows.count == 1 ? windows.first : nil)
         guard let rawWindow = preferred, CFGetTypeID(rawWindow) == AXUIElementGetTypeID() else {
-            throw AnnotatorError(message: "无法确定 Codex 的最近聊天窗口，请先打开要附图的聊天。")
+            throw AnnotatorError(message: "无法确定 \(appName) 的最近聊天窗口，请先打开要附图的聊天。")
         }
         windowElement = (rawWindow as! AXUIElement)
         var elements = descendants(windowElement)
@@ -146,9 +169,9 @@ final class PasteTarget {
             return ComposerCandidate(role: role, hint: hint,
                                      focused: focused.map { CFEqual(element, $0) } ?? false, writableRange: canSetRange)
         }
-        guard let selected = ComposerPolicy.select(candidates, allowFocused: allowFocused) else {
+        guard let selected = ComposerPolicy.select(candidates, allowFocused: allowFocused, target: targetKind) else {
             let areas = candidates.filter { $0.role == "AXTextArea" }.count
-            throw ComposerNotFound(message: "等待并重试后仍无法唯一识别聊天输入框（扫描 \(elements.count) 个控件，\(areas) 个文本区）。请先点 Codex 聊天输入框，再按 ⌘⇧6 重新截图。")
+            throw ComposerNotFound(message: "等待并重试后仍无法唯一识别 \(appName) 聊天输入框（扫描 \(elements.count) 个控件，\(areas) 个文本区）。请先点 \(appName) 聊天输入框，再按 ⌘⇧6 重新截图。")
         }
         composer = elements[selected]
     }
@@ -157,7 +180,7 @@ final class PasteTarget {
     func ensureAvailable() throws {
         guard !application.isTerminated,
               stringAttribute(composer, kAXRoleAttribute) == "AXTextArea" else {
-            throw AnnotatorError(message: "当前 Codex 输入框暂不可用，标注图仍在剪贴板，可手动按 ⌘V。")
+            throw AnnotatorError(message: "当前 \(targetKind.displayName) 输入框暂不可用，标注图仍在剪贴板，可手动按 ⌘V。")
         }
     }
 
@@ -200,8 +223,8 @@ final class PasteTarget {
                         self.restoreFocus(attempt: attempt + 1, imageData: imageData, completion: completion)
                         return
                     }
-                    if !frontmost { throw AnnotatorError(message: "当前 Codex 未成为前台应用，未执行粘贴。") }
-                    if !sameWindow { throw AnnotatorError(message: "当前 Codex 窗口未获得焦点，未执行粘贴。") }
+                    if !frontmost { throw AnnotatorError(message: "当前 \(self.targetKind.displayName) 未成为前台应用，未执行粘贴。") }
+                    if !sameWindow { throw AnnotatorError(message: "当前 \(self.targetKind.displayName) 窗口未获得焦点，未执行粘贴。") }
                     throw AnnotatorError(message: "当前聊天输入框未恢复焦点，等待后仍无法确认，未执行粘贴。")
                 }
                 self.pasteIntoFocusedComposer(imageData: imageData, completion: completion)
@@ -245,26 +268,33 @@ final class PasteTarget {
     /// 已确认当前窗口和当前输入框焦点后，折叠选区并检查实际剪贴板图片再发出粘贴。
     func pasteIntoFocusedComposer(imageData: Data, completion: @escaping (Result<Bool, Error>) -> Void) {
             do {
-                // 像素解码在最终焦点/草稿校验之前完成，缩短校验到发出按键之间的窗口。
-                let observation = AttachmentObservation(imageData: imageData)
-                guard let text = attribute(composer, kAXValueAttribute) as? String else {
+                // 仅在 Codex 下提前建立临时目录基线，缩短校验到发出按键之间的窗口。
+                let observation = targetKind.verifiesClipboardTempFile ? AttachmentObservation(imageData: imageData) : nil
+                let clipboardPNG = NSPasteboard.general.data(forType: .png)
+                if let text = attribute(composer, kAXValueAttribute) as? String {
+                    // 折叠现有选区，防止用户原先选中的正文被图片替换。
+                    var range = CFRange(location: text.utf16.count, length: 0)
+                    if let selectedRange = AXValueCreate(.cfRange, &range) {
+                        _ = AXUIElementSetAttributeValue(composer, kAXSelectedTextRangeAttribute as CFString, selectedRange)
+                    }
+                    var actualRange = CFRange(location: -1, length: -1)
+                    if let rawRange = attribute(self.composer, kAXSelectedTextRangeAttribute),
+                       CFGetTypeID(rawRange) == AXValueGetTypeID(),
+                       AXValueGetValue(rawRange as! AXValue, .cfRange, &actualRange) {
+                        if let reason = PastePolicy.rejection(original: text, current: stringAttribute(composer, kAXValueAttribute),
+                            selection: NSRange(location: actualRange.location, length: actualRange.length), expectedPNG: imageData,
+                            clipboardPNG: clipboardPNG) {
+                            throw AnnotatorError(message: reason)
+                        }
+                    } else if targetKind == .codex {
+                        throw AnnotatorError(message: "无法读取输入框文字选区，未执行粘贴。")
+                    } else if clipboardPNG != imageData {
+                        throw AnnotatorError(message: "剪贴板中的图片已变化，未执行粘贴。标注图仍保存在本地。")
+                    }
+                } else if targetKind == .codex {
                     throw AnnotatorError(message: "当前输入框已聚焦，但无法读取草稿，未执行粘贴。")
-                }
-                // 折叠现有选区，防止用户原先选中的正文被图片替换。
-                var range = CFRange(location: text.utf16.count, length: 0)
-                if let selectedRange = AXValueCreate(.cfRange, &range) {
-                    _ = AXUIElementSetAttributeValue(composer, kAXSelectedTextRangeAttribute as CFString, selectedRange)
-                }
-                var actualRange = CFRange(location: -1, length: -1)
-                guard let rawRange = attribute(self.composer, kAXSelectedTextRangeAttribute),
-                      CFGetTypeID(rawRange) == AXValueGetTypeID(),
-                      AXValueGetValue(rawRange as! AXValue, .cfRange, &actualRange) else {
-                    throw AnnotatorError(message: "无法读取输入框文字选区，未执行粘贴。")
-                }
-                if let reason = PastePolicy.rejection(original: text, current: stringAttribute(composer, kAXValueAttribute),
-                    selection: NSRange(location: actualRange.location, length: actualRange.length), expectedPNG: imageData,
-                    clipboardPNG: NSPasteboard.general.data(forType: .png)) {
-                    throw AnnotatorError(message: reason)
+                } else if clipboardPNG != imageData {
+                    throw AnnotatorError(message: "剪贴板中的图片已变化，未执行粘贴。标注图仍保存在本地。")
                 }
                 guard composerHasFocus(), NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier,
                       attribute(appElement, kAXFocusedWindowAttribute).map({ CFEqual($0, windowElement) }) == true else {
@@ -277,10 +307,14 @@ final class PasteTarget {
                 }
                 down.flags = .maskCommand
                 up.flags = .maskCommand
-                // 使用参考工具的系统 HID 通道；发出前已核对进程、窗口、焦点和草稿。
+                // 使用参考工具的系统 HID 通道；发出前已核对进程、窗口、焦点和剪贴板内容。
                 down.post(tap: .cghidEventTap)
                 up.post(tap: .cghidEventTap)
-                self.observeAttachment(observation, remaining: 30, completion: completion)
+                if let observation = observation {
+                    self.observeAttachment(observation, remaining: 30, completion: completion)
+                } else {
+                    completion(.success(false))
+                }
             } catch { completion(.failure(error)) }
     }
 }
@@ -298,6 +332,8 @@ struct Mark: Equatable {
     var text: String
     /// 文字对象缩放倍数；非文字对象保持默认 1。
     var textScale: CGFloat = 1
+    /// 文字自动换行的最大行宽（源图像素）；nil 表示不限宽。
+    var textMaxWidth: CGFloat? = nil
     /// 标注线条的逻辑点宽度，导出时乘以 Retina 比例；默认中等 4pt。
     var strokeWidth: CGFloat = 4
 }
@@ -425,7 +461,16 @@ class Canvas: NSView {
                 path.line(to: NSPoint(x: last.x - length * cos(angle + offset), y: last.y - length * sin(angle + offset)))
             }
         case .text:
-            (mark.text as NSString).draw(at: first, withAttributes: [.foregroundColor: mark.color, .font: NSFont.systemFont(ofSize: 18 * displayScale * mark.textScale, weight: .semibold)])
+            let fontSize = 18 * displayScale * mark.textScale
+            let attributes = MarkGeometry.textAttributes(fontSize: fontSize, color: mark.color)
+            if let maxWidth = mark.textMaxWidth, maxWidth > 0 {
+                let size = MarkGeometry.textSize(mark.text, fontSize: fontSize, maxWidth: maxWidth)
+                (mark.text as NSString).draw(with: CGRect(origin: first, size: size),
+                                             options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                             attributes: attributes, context: nil)
+            } else {
+                (mark.text as NSString).draw(at: first, withAttributes: attributes)
+            }
         }
         path.stroke()
     }
@@ -747,9 +792,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 case .success(let target):
                     target.paste(imageData: data) { result in
                         switch result {
-                        case .success:
-                            // 文件证据说明 Codex 接收了匹配图片；是否显示在正确聊天仍以缩略图为准。
-                            session.update("paste_requested", "检测到 Codex 接收的匹配图片，请确认当前聊天的附件缩略图；标注图仍在剪贴板，未自动发送。", image: file)
+                        case .success(let verified):
+                            let appName = target.targetKind.displayName
+                            let summary = verified
+                                ? "检测到 \(appName) 接收的匹配图片，请确认当前聊天的附件缩略图；标注图仍在剪贴板，未自动发送。"
+                                : "已向 \(appName) 发送粘贴指令，请确认当前聊天的附件缩略图；标注图仍在剪贴板，未自动发送。"
+                            session.update("paste_requested", summary, image: file)
                         case .failure(let error):
                             session.update("saved", error.localizedDescription, image: file)
                             self.showError("图片已保存并复制，但未自动附图。\n\(error.localizedDescription)\n\n可在目标聊天按 ⌘V。")

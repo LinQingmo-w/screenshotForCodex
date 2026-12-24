@@ -18,6 +18,33 @@ import ImageIO
         assert(ComposerPolicy.select([candidate("code editor", focused: true)], allowFocused: true) == nil)
         assert(ComposerPolicy.select([candidate("", focused: true), candidate("", focused: true)], allowFocused: true) == nil)
         assert(ComposerPolicy.select([candidate("", focused: true, role: "AXTextField")], allowFocused: true) == nil)
+        // Antigravity 输入框策略：兼容富文本不可写选区和 Antigravity 提示词，仍排除终端/编辑器/搜索框。
+        assert(ComposerPolicy.select([candidate("Ask anything")], allowFocused: false, target: .antigravity) == 0)
+        assert(ComposerPolicy.select([candidate("Antigravity Chat")], allowFocused: false, target: .antigravity) == 0)
+        assert(ComposerPolicy.select([candidate("", focused: true, writable: false)], allowFocused: true, target: .antigravity) == 0)
+        assert(ComposerPolicy.select([candidate("Terminal", focused: true, writable: false)], allowFocused: true, target: .antigravity) == nil)
+        assert(ComposerPolicy.select([candidate("Code Editor", focused: true, writable: false)], allowFocused: true, target: .antigravity) == nil)
+        // 多目标选择策略：前台优先 → 最近使用时间优先 → 默认回退 Codex 再 Antigravity。
+        let codex = RunningTarget(kind: .codex, pid: 100, isFrontmost: false)
+        let codexFront = RunningTarget(kind: .codex, pid: 100, isFrontmost: true)
+        let agy = RunningTarget(kind: .antigravity, pid: 200, isFrontmost: false)
+        let agyFront = RunningTarget(kind: .antigravity, pid: 200, isFrontmost: true)
+        assert(TargetSelectionPolicy.select(running: [], lastUsed: [:]) == .noneRunning)
+        assert(TargetSelectionPolicy.select(running: [codex], lastUsed: [:]) == .selected(codex))
+        assert(TargetSelectionPolicy.select(running: [agy], lastUsed: [:]) == .selected(agy))
+        assert(TargetSelectionPolicy.select(running: [codex, agy], lastUsed: [:]) == .selected(codex))
+        assert(TargetSelectionPolicy.select(running: [codex, agy], lastUsed: [.codex: 10, .antigravity: 20]) == .selected(agy))
+        assert(TargetSelectionPolicy.select(running: [codex, agy], lastUsed: [.codex: 30, .antigravity: 20]) == .selected(codex))
+        assert(TargetSelectionPolicy.select(running: [codex, agy], lastUsed: [.codex: 20, .antigravity: 20]) == .selected(codex))
+        assert(TargetSelectionPolicy.select(running: [codex, agyFront], lastUsed: [.codex: 99, .antigravity: 10]) == .selected(agyFront))
+        assert(TargetSelectionPolicy.select(running: [codexFront, agy], lastUsed: [.codex: 10, .antigravity: 99]) == .selected(codexFront))
+        assert(TargetSelectionPolicy.select(running: [agy], lastUsed: [.codex: 99, .antigravity: 10]) == .selected(agy))
+        let agy2 = RunningTarget(kind: .antigravity, pid: 201, isFrontmost: false)
+        assert(TargetSelectionPolicy.select(running: [agy, agy2], lastUsed: [.antigravity: 50]) == .ambiguous(.antigravity))
+        let encoded = TargetSelectionPolicy.encode(lastUsed: [.codex: 1700000001.5, .antigravity: 1700000009.25])
+        let decoded = TargetSelectionPolicy.decode(encoded)
+        assert(decoded[.codex] == 1700000001.5 && decoded[.antigravity] == 1700000009.25)
+        assert(TargetSelectionPolicy.decode("invalid,com.openai.codex=nan,com.google.antigravity=42.5") == [.antigravity: 42.5])
         // 用可控队列模拟 AX 树恢复；等待期间不触发粘贴或多次完成。
         var pending: [() -> Void] = []
         var lookups = 0

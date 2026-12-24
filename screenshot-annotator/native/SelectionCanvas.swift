@@ -51,6 +51,9 @@ final class SelectionCanvas: Canvas, NSTextFieldDelegate {
     private(set) var textEditor: NSTextField?
     private var editingIndex: Int?
     private var textOrigin = CGPoint.zero
+    /// 行内编辑框的顶部锚点与最大换行宽度（逻辑点），换行时保持顶部不动并向下扩展。
+    private var textTopY: CGFloat = 0
+    private var textWrapWidth: CGFloat = 160
     var markSelectionChanged: ((Mark?) -> Void)?
 
     /// 源像素与屏幕逻辑点的比例，供对象命中与字体尺寸使用。
@@ -147,7 +150,7 @@ final class SelectionCanvas: Canvas, NSTextFieldDelegate {
         selectMark(nil)
     }
 
-    /// 原生编辑框固定在文字位置，不启动模态窗口，不阻塞其他工具。
+    /// 原生编辑框固定在文字位置，不启动模态窗口，不阻塞其他工具；触到右边缘自动换行。
     func beginText(at pixel: CGPoint, editing index: Int? = nil) {
         commitTextEditing()
         let old = index.flatMap { marks.indices.contains($0) ? marks[$0] : nil }
@@ -156,10 +159,22 @@ final class SelectionCanvas: Canvas, NSTextFieldDelegate {
         suppressedMark = index
         selectMark(index)
         let font = NSFont.systemFont(ofSize: 18 * (old?.textScale ?? currentTextScale), weight: .semibold)
-        let width = max(160, ((old?.text ?? "") as NSString).size(withAttributes: [.font: font]).width + 20)
-        let x = min(bounds.maxX - 60, max(0, textOrigin.x / pixelScale - 5))
-        let y = min(bounds.maxY - font.pointSize - 14, max(0, textOrigin.y / pixelScale - 5))
-        let field = NSTextField(frame: CGRect(x: x, y: y, width: min(width, bounds.maxX - x - 4), height: font.pointSize + 14))
+        let horizontalInset: CGFloat = 14
+        let verticalInset: CGFloat = 12
+        let rightLimit = min(bounds.maxX, selection?.maxX ?? bounds.maxX) - 4
+        let bottomLimit = max(4, selection?.minY ?? 4)
+        let x = min(max(0, rightLimit - 60), max(0, textOrigin.x / pixelScale - 5))
+        let maxFieldWidth = max(60, rightLimit - x)
+        textWrapWidth = max(46, maxFieldWidth - horizontalInset)
+        let singleLineHeight = ceil(font.pointSize) + verticalInset
+        if let index = index, marks.indices.contains(index) {
+            let oldRect = markRect(index)
+            textTopY = min(bounds.maxY - 4, oldRect.maxY + verticalInset / 2)
+        } else {
+            let initialY = min(bounds.maxY - singleLineHeight, max(bottomLimit, textOrigin.y / pixelScale - 5))
+            textTopY = initialY + singleLineHeight
+        }
+        let field = NSTextField(frame: CGRect(x: x, y: max(bottomLimit, textTopY - singleLineHeight), width: min(160, maxFieldWidth), height: singleLineHeight))
         field.stringValue = old?.text ?? ""
         field.font = font
         field.textColor = old?.color ?? ink
@@ -168,19 +183,41 @@ final class SelectionCanvas: Canvas, NSTextFieldDelegate {
         field.isEditable = true
         field.isSelectable = true
         field.focusRingType = .none
-        field.usesSingleLineMode = true
-        field.cell?.isScrollable = true
+        field.usesSingleLineMode = false
+        field.cell?.wraps = true
+        field.cell?.isScrollable = false
+        field.lineBreakMode = .byWordWrapping
         field.delegate = self
         field.target = self
         field.action = #selector(commitTextAction)
         textEditor = field
         addSubview(field)
+        updateTextEditorFrame()
         window?.makeFirstResponder(field)
         if let editor = field.currentEditor() as? NSTextView {
             editor.insertionPointColor = .darkGray
             editor.setSelectedRange(NSRange(location: field.stringValue.utf16.count, length: 0))
         }
         needsDisplay = true
+    }
+
+    /// 随输入内容同步扩展编辑框宽度，触及右边缘后固定行宽并向下自动换行。
+    private func updateTextEditorFrame() {
+        guard let field = textEditor, let font = field.font else { return }
+        let horizontalInset: CGFloat = 14
+        let verticalInset: CGFloat = 12
+        let value = (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
+        let maxFieldWidth = max(60, textWrapWidth + horizontalInset)
+        let singleWidth = ceil((value as NSString).size(withAttributes: [.font: font]).width)
+        let fieldWidth = min(maxFieldWidth, max(min(160, maxFieldWidth), singleWidth + horizontalInset + 8))
+        let contentWidth = max(20, fieldWidth - horizontalInset)
+        let measured = MarkGeometry.textSize(value.isEmpty ? " " : value, fontSize: font.pointSize, maxWidth: contentWidth)
+        let singleLineHeight = ceil(font.pointSize) + verticalInset
+        let bottomLimit = max(4, selection?.minY ?? 4)
+        let desiredHeight = max(singleLineHeight, ceil(measured.height) + verticalInset)
+        let maxHeight = max(singleLineHeight, textTopY - bottomLimit)
+        let fieldHeight = min(desiredHeight, maxHeight)
+        field.frame = CGRect(x: field.frame.minX, y: max(bottomLimit, textTopY - fieldHeight), width: fieldWidth, height: fieldHeight)
     }
 
     /// 回车只提交当前文字；下一次回车才由画布触发整张图完成。
@@ -191,17 +228,30 @@ final class SelectionCanvas: Canvas, NSTextFieldDelegate {
         guard let field = textEditor else { return }
         let value = (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
         let index = editingIndex
+        let wrapWidthPixels = textWrapWidth * pixelScale
+        let anchorTopY = textTopY
         textEditor = nil
         editingIndex = nil
         suppressedMark = nil
         window?.makeFirstResponder(self)
         field.removeFromSuperview()
         let before = marks
+        let trimmedEmpty = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if let index = index, marks.indices.contains(index) {
-            if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { marks.remove(at: index); selectMark(nil) }
-            else { marks[index].text = value; selectMark(index) }
-        } else if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            marks.append(Mark(tool: .text, points: [textOrigin], color: ink, text: value, textScale: currentTextScale))
+            if trimmedEmpty { marks.remove(at: index); selectMark(nil) }
+            else {
+                let scale = marks[index].textScale
+                let size = MarkGeometry.textSize(value, fontSize: 18 * pixelScale * scale, maxWidth: wrapWidthPixels)
+                let origin = CGPoint(x: textOrigin.x, y: max(0, (anchorTopY - 6) * pixelScale - size.height))
+                marks[index].text = value
+                marks[index].textMaxWidth = wrapWidthPixels
+                marks[index].points = [origin]
+                selectMark(index)
+            }
+        } else if !trimmedEmpty {
+            let size = MarkGeometry.textSize(value, fontSize: 18 * pixelScale * currentTextScale, maxWidth: wrapWidthPixels)
+            let origin = CGPoint(x: textOrigin.x, y: max(0, (anchorTopY - 6) * pixelScale - size.height))
+            marks.append(Mark(tool: .text, points: [origin], color: ink, text: value, textScale: currentTextScale, textMaxWidth: wrapWidthPixels))
             selectMark(marks.count - 1)
         }
         remember(before)
@@ -230,12 +280,9 @@ final class SelectionCanvas: Canvas, NSTextFieldDelegate {
     /// 点击工具或画布造成失焦时完成行内编辑，避免留下隐藏的编辑状态。
     func controlTextDidEndEditing(_ obj: Notification) { commitTextEditing() }
 
-    /// 输入时随内容扩展编辑框，长文字仍可在原生单行编辑器内水平滚动。
+    /// 输入时随内容扩展编辑框，触到选区右边缘后保持宽度并向下自动换行。
     func controlTextDidChange(_ obj: Notification) {
-        guard let field = textEditor else { return }
-        let value = (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
-        let width = max(160, (value as NSString).size(withAttributes: [.font: field.font!]).width + 20)
-        field.frame.size.width = min(width, bounds.maxX - field.frame.minX - 4)
+        updateTextEditorFrame()
     }
 
     /// 预选只显示边框，不开启工具栏；按窗口快照的前后顺序选择鼠标所在最上层窗口。

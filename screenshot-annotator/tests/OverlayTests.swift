@@ -146,7 +146,7 @@ import AppKit
         assert(editable.marks[textIndex].text == "输入中直接切工具")
         assert(editButtons[0].contentTintColor == NSColor.systemGreen)
         editable.beginText(at: .zero, editing: textIndex)
-        typeText("输入中直接改颜色")
+        typeText("改颜色")
         editColors[1].performClick(nil)
         assert(editable.textEditor == nil && editable.marks[textIndex].color == NSColor.systemBlue)
         assert(editColors[1].layer?.borderWidth == 3)
@@ -163,6 +163,28 @@ import AppKit
         editable.beginText(at: CGPoint(x: 20, y: 20))
         assert(editable.textEditor?.font?.pointSize == 24)
         editable.commitTextEditing()
+        // 长文字触到选区右边缘时应固定行宽并自动换行，提交与缩放均保留换行宽度。
+        let wrapCanvas = SelectionCanvas(image: image, pixelSize: CGSize(width: 240, height: 180))
+        wrapCanvas.frame = CGRect(x: 0, y: 0, width: 240, height: 180)
+        wrapCanvas.selection = CGRect(x: 20, y: 20, width: 160, height: 140)
+        wrapCanvas.beginText(at: CGPoint(x: 80, y: 120))
+        let wrapField = wrapCanvas.textEditor!
+        let initialHeight = wrapField.frame.height
+        let longText = "这是一段很长的中文测试文字触到选区右边缘后应该自动换行显示"
+        wrapField.stringValue = longText
+        (wrapField.currentEditor() as? NSTextView)?.string = longText
+        wrapCanvas.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: wrapField))
+        assert(wrapField.frame.maxX <= wrapCanvas.selection!.maxX)
+        assert(wrapField.frame.height > initialHeight)
+        wrapCanvas.commitTextEditing()
+        let wrappedMark = wrapCanvas.marks.last!
+        assert(wrappedMark.textMaxWidth != nil)
+        let wrappedBounds = MarkGeometry.bounds(wrappedMark, fontSize: 18)
+        let singleLineBounds = MarkGeometry.bounds(Mark(tool: .text, points: wrappedMark.points, color: .systemRed, text: "短"), fontSize: 18)
+        assert(wrappedBounds.width <= wrappedMark.textMaxWidth! + 1)
+        assert(wrappedBounds.height > singleLineBounds.height * 1.5)
+        let scaledWrap = MarkGeometry.transformed(wrappedMark, from: wrappedBounds, to: CGRect(origin: wrappedBounds.origin, size: CGSize(width: wrappedBounds.width * 2, height: wrappedBounds.height * 2)))
+        assert(scaledWrap.textMaxWidth! > wrappedMark.textMaxWidth! * 1.9)
         editButtons[0].performClick(nil)
         assert(sizeControl.segmentCount == 3 && sizeControl.selectedSegment == 1)
         sizeControl.selectedSegment = 2
