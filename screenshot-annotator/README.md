@@ -6,7 +6,7 @@
 
 ## 功能
 
-当前版本：**0.7.6**。新增窗口悬停预选、标注后锁定选区移动和双击空白处完成，并修复 Codex 控件树未启用时找不到输入框的问题。
+当前版本：**0.7.7**。新增 Antigravity 自动附图支持（按最近使用时间自动切换 Codex / Antigravity）与文字标注触边自动换行。
 
 - **随处截图**：菜单栏或全局快捷键启动，无需先聚焦 Codex 或 Antigravity。
 - **窗口预选与调整范围**：鼠标悬停自动预选最上层窗口，单击采用，也可直接拖动自选范围。无标注时可移动选区；有标注后仅调整边缘和手柄，标注位置固定，超出选区的部分裁掉。
@@ -21,7 +21,7 @@
 
 ## 下载与安装
 
-1. 前往 [Releases](https://github.com/LinQingmo-w/screenshotForCodex/releases/latest)，下载 `screenshotForCodex-0.7.6-macOS-arm64.zip`。GitHub 自动提供的 `Source code` 是源码，不是可直接运行的 App。
+1. 前往 [Releases](https://github.com/LinQingmo-w/screenshotForCodex/releases/latest)，下载 `screenshotForCodex-0.7.7-macOS-arm64.zip`。GitHub 自动提供的 `Source code` 是源码，不是可直接运行的 App。
 2. 解压，将完整的 **screenshotForCodex.app** 拖入“应用程序”。更新时先从菜单栏退出旧版，再替换 App。
 3. 双击打开。应用常驻菜单栏，没有普通主窗口。
 4. 点击菜单栏图标 → **检查权限**，按提示开启辅助功能与屏幕录制权限；首次授权后重新打开应用。
